@@ -247,6 +247,63 @@ class TestStudioFeatures(unittest.TestCase):
 
         asyncio.run(_run())
 
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe required")
+    def test_far_person_body_triggers_smart_body_framing(self) -> None:
+        from video_mcp.media.face_tracker import SubjectFocus
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                clip = tmp_path / "far_body.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y",
+                        "-f", "lavfi", "-i", "testsrc=duration=1.0:size=640x360:rate=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        str(clip),
+                    ],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                cfg = Settings(
+                    workspace_dir=tmp_path / "ws",
+                    db_path=tmp_path / "ws" / "video.db",
+                    release_dir=tmp_path / "rel",
+                    allowed_local_roots=[tmp_path],
+                )
+                app = AppContext.create(cfg)
+                try:
+                    sid = (await ingest.ingest_source(app, str(clip)))["source"]["source_id"]
+                    created = editing.create_edit_job(
+                        app,
+                        title="Far Person Body Frame",
+                        source_ids=[sid],
+                        operations=[{"op": "smart_crop", "enabled": True, "layout": "crop"}],
+                        output_profile="vertical_9x16",
+                    )
+                    far_subject = SubjectFocus(
+                        focus_x=0.32,
+                        focus_y=0.45,
+                        span_x=0.42,
+                        span_y=0.25,
+                        far_or_wide=True,
+                        detected_kind="body",
+                    )
+                    with patch(
+                        "video_mcp.media.pipeline.estimate_subject_focus",
+                        new=AsyncMock(return_value=far_subject),
+                    ):
+                        rendered = await editing.render_edit_job(app, created["job"]["job_id"])
+                    v_art = next(a for a in rendered["job"]["artifacts"] if a["kind"] == "video_9x16")
+                    self.assertEqual(v_art["metadata"]["width"], 1080)
+                    self.assertEqual(v_art["metadata"]["height"], 1920)
+                finally:
+                    app.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

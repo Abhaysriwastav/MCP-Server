@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from video_mcp.media.face_tracker import estimate_face_center_x
+from video_mcp.media.face_tracker import SubjectFocus, estimate_subject_focus
 from video_mcp.media.ffmpeg_runner import FFmpegRunner, sha256_file
 from video_mcp.media.job_control import JobControlHandle
 from video_mcp.media.social_kit import generate_social_kit
@@ -184,7 +184,11 @@ def _render_text_overlay_png(
 
 
 def _reframe_filter(
-    width: int, height: int, mode: str = "crop", focus_x: float = 0.5
+    width: int,
+    height: int,
+    mode: str = "crop",
+    focus_x: float = 0.5,
+    focus_y: float = 0.5,
 ) -> str:
     if mode == "pad":
         return (
@@ -192,35 +196,46 @@ def _reframe_filter(
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
         )
     clamped_x = min(1.0, max(0.0, focus_x))
+    clamped_y = min(1.0, max(0.0, focus_y))
     x_expr = f"max(0,min(iw-{width},iw*{clamped_x:.4f}-{width / 2:.1f}))"
+    y_expr = f"max(0,min(ih-{height},ih*{clamped_y:.4f}-{height / 2:.1f}))"
     return (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height}:'{x_expr}':(ih-{height})/2,setsar=1"
+        f"crop={width}:{height}:'{x_expr}':'{y_expr}',setsar=1"
     )
 
 
 def _vertical_layout_filter_complex(
-    width: int, height: int, layout: str, focus_x: float = 0.5
+    width: int,
+    height: int,
+    layout: str,
+    focus_x: float = 0.5,
+    focus_y: float = 0.45,
 ) -> str:
-    """Return FFmpeg filter_complex string for `blur_bg` or `split_screen` vertical layouts."""
-    if layout == "blur_bg":
+    """Return FFmpeg filter_complex string for `blur_bg`, `smart_body`, or `split_screen` layouts."""
+    if layout in ("blur_bg", "smart_body"):
+        # Keeps the entire person/body & wide scene cleanly visible over a matching blurred 9:16 fill
+        clamped_x = min(1.0, max(0.0, focus_x))
+        bg_x = f"max(0,min(iw-{width},iw*{clamped_x:.4f}-{width / 2:.1f}))"
         return (
             "[0:v]split=2[bg][fg];"
             f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},gblur=sigma=28,setsar=1[bgblur];"
+            f"crop={width}:{height}:'{bg_x}':(ih-{height})/2,gblur=sigma=28,setsar=1[bgblur];"
             f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1[fgsc];"
             "[bgblur][fgsc]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
         )
-    # split_screen: top half = wide gameplay center, bottom half = zoomed face/action crop
+    # split_screen: top half = wide gameplay center, bottom half = zoomed face/body crop
     half_h = height // 2
     clamped_x = min(1.0, max(0.0, focus_x))
+    clamped_y = min(1.0, max(0.0, focus_y))
     x_expr = f"max(0,min(iw-{width},iw*{clamped_x:.4f}-{width / 2:.1f}))"
+    y_expr = f"max(0,min(ih-{half_h},ih*{clamped_y:.4f}-{half_h / 2:.1f}))"
     return (
         "[0:v]split=2[top][bot];"
         f"[top]scale={width}:{half_h}:force_original_aspect_ratio=increase,"
         f"crop={width}:{half_h}:(iw-{width})/2:(ih-{half_h})/2,setsar=1[t];"
         f"[bot]scale={width}:{half_h}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{half_h}:'{x_expr}':(ih-{half_h})/2,setsar=1[b];"
+        f"crop={width}:{half_h}:'{x_expr}':'{y_expr}',setsar=1[b];"
         "[t][b]vstack=inputs=2,setsar=1[vout]"
     )
 
@@ -542,12 +557,10 @@ class VideoPipeline:
 
         use_smart_crop = any(op.enabled for op in smart_crop_ops)
         vertical_layout = smart_crop_ops[-1].layout if smart_crop_ops else "crop"
-        face_x = 0.5
-        if use_smart_crop and vertical_layout in ("crop", "split_screen") and any(
-            k == "video_9x16" for k, *_ in targets
-        ):
-            _report(74.0, "Tracking speaker face for 9:16")
-            face_x = await estimate_face_center_x(master_path)
+        subject = SubjectFocus()
+        if use_smart_crop and any(k == "video_9x16" for k, *_ in targets):
+            _report(74.0, "Tracking face & full body for 9:16")
+            subject = await estimate_subject_focus(master_path)
 
         for idx, (kind, filename, w, h) in enumerate(targets):
             await _checkpoint()
@@ -556,8 +569,11 @@ class VideoPipeline:
             e_pct = s_pct + step_span
             _report(s_pct, stage_label)
             out_path = job_dir / filename
-            focus_x = face_x if kind == "video_9x16" else 0.5
+            focus_x = subject.focus_x if kind == "video_9x16" else 0.5
+            focus_y = subject.focus_y if kind == "video_9x16" else 0.5
             layout = vertical_layout if kind == "video_9x16" else "crop"
+            if kind == "video_9x16" and layout == "crop" and subject.far_or_wide:
+                layout = "smart_body"
             await self._export_rendition(
                 master_path,
                 out_path,
@@ -565,6 +581,7 @@ class VideoPipeline:
                 h,
                 master_probe["has_audio"],
                 focus_x=focus_x,
+                focus_y=focus_y,
                 layout=layout,
                 progress_cb=_sub_progress(s_pct, e_pct, stage_label),
                 duration_sec=master_dur or None,
@@ -1355,12 +1372,15 @@ class VideoPipeline:
         height: int,
         has_audio: bool,
         focus_x: float = 0.5,
+        focus_y: float = 0.5,
         layout: str = "crop",
         progress_cb: Callable[[float], None] | None = None,
         duration_sec: float | None = None,
     ) -> None:
-        if layout in ("blur_bg", "split_screen"):
-            fc = _vertical_layout_filter_complex(width, height, layout=layout, focus_x=focus_x)
+        if layout in ("blur_bg", "smart_body", "split_screen"):
+            fc = _vertical_layout_filter_complex(
+                width, height, layout=layout, focus_x=focus_x, focus_y=focus_y
+            )
             args = [
                 "-i",
                 str(master_path),
@@ -1377,7 +1397,7 @@ class VideoPipeline:
                 str(output_path),
             ]
         else:
-            vf = _reframe_filter(width, height, mode="crop", focus_x=focus_x)
+            vf = _reframe_filter(width, height, mode="crop", focus_x=focus_x, focus_y=focus_y)
             args = [
                 "-i",
                 str(master_path),
