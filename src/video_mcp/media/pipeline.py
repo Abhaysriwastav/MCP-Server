@@ -139,6 +139,50 @@ def _atempo_chain(factor: float) -> list[str]:
     return filters
 
 
+def _render_text_overlay_png(
+    text: str, font_size: int, font_color: str, out_path: Path
+) -> Path | None:
+    """Render a transparent PNG text banner using Pillow when FFmpeg lacks `drawtext`."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    font: Any = None
+    for candidate in (
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ):
+        if Path(candidate).is_file():
+            try:
+                font = ImageFont.truetype(candidate, size=max(16, int(font_size)))
+                break
+            except Exception:
+                pass
+    if font is None:
+        font = ImageFont.load_default()
+
+    dummy = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(dummy)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = max(1, bbox[2] - bbox[0])
+    th = max(1, bbox[3] - bbox[1])
+    pad_x, pad_y = 22, 14
+    w, h = tw + pad_x * 2, th + pad_y * 2
+
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([(0, 0), (w - 1, h - 1)], radius=12, fill=(0, 0, 0, 150))
+    try:
+        d.text((pad_x - bbox[0], pad_y - bbox[1]), text, font=font, fill=font_color)
+    except Exception:
+        d.text((pad_x - bbox[0], pad_y - bbox[1]), text, font=font, fill="white")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(str(out_path), format="PNG")
+    return out_path
+
+
 def _reframe_filter(
     width: int, height: int, mode: str = "crop", focus_x: float = 0.5
 ) -> str:
@@ -726,6 +770,7 @@ class VideoPipeline:
         a_filters: list[str] = []
         extra_inputs: list[str] = []
         overlay_ops: list[WatermarkOp] = []
+        text_png_overlays: list[tuple[Path, TextOverlayOp]] = []
 
         for op in operations:
             if isinstance(op, TrimOp):
@@ -766,19 +811,29 @@ class VideoPipeline:
                     if has_audio:
                         a_filters.extend(_atempo_chain(op.factor))
             elif isinstance(op, TextOverlayOp):
-                y_expr = {
-                    "top": "40",
-                    "center": "(h-text_h)/2",
-                    "bottom": "h-text_h-48",
-                }[op.position]
-                draw = (
-                    f"drawtext=text='{_escape_drawtext(op.text)}':"
-                    f"fontsize={op.font_size}:fontcolor={op.font_color}:"
-                    f"x=(w-text_w)/2:y={y_expr}:box=1:boxcolor=black@0.45:boxborderw=10"
-                )
-                if op.start_sec is not None and op.end_sec is not None:
-                    draw += f":enable='between(t,{op.start_sec:.3f},{op.end_sec:.3f})'"
-                v_filters.append(draw)
+                if self.runner.has_filter("drawtext"):
+                    y_expr = {
+                        "top": "40",
+                        "center": "(h-text_h)/2",
+                        "bottom": "h-text_h-48",
+                    }[op.position]
+                    draw = (
+                        f"drawtext=text='{_escape_drawtext(op.text)}':"
+                        f"fontsize={op.font_size}:fontcolor={op.font_color}:"
+                        f"x=(w-text_w)/2:y={y_expr}:box=1:boxcolor=black@0.45:boxborderw=10"
+                    )
+                    if op.start_sec is not None and op.end_sec is not None:
+                        draw += f":enable='between(t,{op.start_sec:.3f},{op.end_sec:.3f})'"
+                    v_filters.append(draw)
+                else:
+                    png_path = _render_text_overlay_png(
+                        op.text,
+                        op.font_size,
+                        op.font_color,
+                        output_path.parent / f"text_overlay_{uuid.uuid4().hex[:8]}.png",
+                    )
+                    if png_path is not None:
+                        text_png_overlays.append((png_path, op))
             elif isinstance(op, BurnSubtitlesOp):
                 sub_path = Path(op.subtitle_path)
                 if not sub_path.is_file():
@@ -807,16 +862,19 @@ class VideoPipeline:
         args: list[str] = [*pre_trim, "-i", str(input_path)]
         for wm in overlay_ops:
             extra_inputs.extend(["-i", watermark_sources[wm.image_source_id].local_path])
+        for png_path, _txt_op in text_png_overlays:
+            extra_inputs.extend(["-i", str(png_path)])
         args.extend(extra_inputs)
 
-        if overlay_ops:
-            # Use filter_complex when watermark inputs are present
+        if overlay_ops or text_png_overlays:
+            # Use filter_complex when watermark or PNG text overlay inputs are present
             fc_parts: list[str] = []
             cur_v = "0:v"
             if v_filters:
                 fc_parts.append(f"[{cur_v}]{','.join(v_filters)}[vbase]")
                 cur_v = "vbase"
-            for idx, wm in enumerate(overlay_ops, start=1):
+            input_idx = 1
+            for wm in overlay_ops:
                 pos_expr = {
                     "top-left": f"{wm.margin_px}:{wm.margin_px}",
                     "top-right": f"W-w-{wm.margin_px}:{wm.margin_px}",
@@ -824,12 +882,29 @@ class VideoPipeline:
                     "bottom-right": f"W-w-{wm.margin_px}:H-h-{wm.margin_px}",
                 }[wm.position]
                 fc_parts.append(
-                    f"[{idx}:v]scale={wm.scale_width}:-1,format=rgba,"
-                    f"colorchannelmixer=aa={wm.opacity:.2f}[wm{idx}]"
+                    f"[{input_idx}:v]scale={wm.scale_width}:-1,format=rgba,"
+                    f"colorchannelmixer=aa={wm.opacity:.2f}[wm{input_idx}]"
                 )
-                next_v = f"vout{idx}"
-                fc_parts.append(f"[{cur_v}][wm{idx}]overlay={pos_expr}[{next_v}]")
+                next_v = f"vout{input_idx}"
+                fc_parts.append(f"[{cur_v}][wm{input_idx}]overlay={pos_expr}[{next_v}]")
                 cur_v = next_v
+                input_idx += 1
+
+            for _png_path, txt_op in text_png_overlays:
+                pos_expr = {
+                    "top": "(W-w)/2:40",
+                    "center": "(W-w)/2:(H-h)/2",
+                    "bottom": "(W-w)/2:H-h-48",
+                }[txt_op.position]
+                enable_part = ""
+                if txt_op.start_sec is not None and txt_op.end_sec is not None:
+                    enable_part = f":enable='between(t,{txt_op.start_sec:.3f},{txt_op.end_sec:.3f})'"
+                next_v = f"vout{input_idx}"
+                fc_parts.append(
+                    f"[{cur_v}][{input_idx}:v]overlay={pos_expr}{enable_part}[{next_v}]"
+                )
+                cur_v = next_v
+                input_idx += 1
 
             map_args = ["-map", f"[{cur_v}]"]
             if has_audio:

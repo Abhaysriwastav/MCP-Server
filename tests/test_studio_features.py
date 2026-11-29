@@ -202,6 +202,51 @@ class TestStudioFeatures(unittest.TestCase):
 
         asyncio.run(_run())
 
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe required")
+    def test_text_overlay_pillow_fallback_when_drawtext_missing(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                clip = tmp_path / "sample.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y",
+                        "-f", "lavfi", "-i", "testsrc=duration=1.2:size=320x240:rate=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        str(clip),
+                    ],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                cfg = Settings(
+                    workspace_dir=tmp_path / "ws",
+                    db_path=tmp_path / "ws" / "video.db",
+                    release_dir=tmp_path / "rel",
+                    allowed_local_roots=[tmp_path],
+                )
+                app = AppContext.create(cfg)
+                try:
+                    sid = (await ingest.ingest_source(app, str(clip)))["source"]["source_id"]
+                    created = editing.create_edit_job(
+                        app,
+                        title="Hook Overlay Fallback",
+                        source_ids=[sid],
+                        operations=[
+                            {"op": "text_overlay", "text": "GTA VI Viral Hook!", "position": "top"}
+                        ],
+                        output_profile="vertical_9x16",
+                    )
+                    with patch.object(app.runner, "has_filter", return_value=False):
+                        rendered = await editing.render_edit_job(app, created["job"]["job_id"])
+                    kinds = {a["kind"] for a in rendered["job"]["artifacts"]}
+                    self.assertIn("video_9x16", kinds)
+                finally:
+                    app.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
