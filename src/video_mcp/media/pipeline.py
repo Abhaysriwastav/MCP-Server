@@ -357,12 +357,15 @@ class VideoPipeline:
         cached_segments: list[TranscriptSegment] | None = None
         if caption_ops or (voice_ops and not voice_ops[-1].script_text):
             await _checkpoint()
-            if self.transcriber is None:
-                raise RuntimeError("Transcription requested but Transcriber is not configured.")
-            _report(16.0, "Transcribing audio (Whisper)")
-            cached_segments = await self.transcriber.transcribe_media(
-                pre_caption_path, word_timestamps=True
-            )
+            if not has_audio:
+                cached_segments = []
+            else:
+                if self.transcriber is None:
+                    raise RuntimeError("Transcription requested but Transcriber is not configured.")
+                _report(16.0, "Transcribing audio (Whisper)")
+                cached_segments = await self.transcriber.transcribe_media(
+                    pre_caption_path, word_timestamps=True
+                )
 
         voiced_path = pre_caption_path
         if voice_ops:
@@ -432,8 +435,7 @@ class VideoPipeline:
             )
             has_audio = True
 
-        if caption_ops:
-            assert cached_segments is not None
+        if caption_ops and cached_segments:
             cap_op = caption_ops[-1]
             _report(60.0, "Generating captions")
             transcript_path = job_dir / "transcript.json"

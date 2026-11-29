@@ -295,6 +295,13 @@ class Transcriber:
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout:
+            stderr_low = (proc.stderr or b"").decode("utf-8", errors="ignore").lower()
+            if (
+                "does not contain any stream" in stderr_low
+                or "matches no streams" in stderr_low
+                or (proc.returncode == 0 and not proc.stdout)
+            ):
+                return None
             return str(media_path)
         return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
@@ -303,8 +310,10 @@ class Transcriber:
     ) -> list[TranscriptSegment]:
         if not media_path.is_file():
             raise TranscriberError(f"Media file not found for transcription: {media_path}")
-        model = self._get_model()
         audio_input = self._decode_audio_input(media_path)
+        if audio_input is None:
+            return []
+        model = self._get_model()
 
         def _run_with_model(active_model: Any) -> list[Any]:
             raw_segments, _info = active_model.transcribe(
