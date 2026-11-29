@@ -62,7 +62,7 @@ def _apply_config_update(app: AppContext, payload: dict[str, Any]) -> dict[str, 
         s.ffmpeg_timeout_sec = max(10, int(payload["ffmpeg_timeout_sec"]))
         app.runner.timeout_sec = s.ffmpeg_timeout_sec
     if "max_download_mb" in payload:
-        s.max_download_mb = max(1, int(payload["max_download_mb"]))
+        s.max_download_mb = max(0, int(payload["max_download_mb"]))
     if "download_timeout_sec" in payload:
         s.download_timeout_sec = max(5, int(payload["download_timeout_sec"]))
     if "allow_private_urls" in payload:
@@ -306,11 +306,6 @@ def create_dashboard_server(
                     length = int(self.headers.get("Content-Length", "0"))
                     if length <= 0:
                         raise ValueError("Empty upload body.")
-                    max_bytes = app.settings.max_download_mb * 1024 * 1024
-                    if length > max_bytes:
-                        raise ValueError(
-                            f"File exceeds max_download_mb ({app.settings.max_download_mb} MiB)"
-                        )
 
                     sources_dir = app.settings.workspace_dir / "sources"
                     sources_dir.mkdir(parents=True, exist_ok=True)

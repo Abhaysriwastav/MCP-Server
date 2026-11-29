@@ -882,8 +882,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 <input type="number" id="cfg-ffmpeg-timeout" min="10" />
               </div>
               <div>
-                <label>Max Remote Download (MiB)</label>
-                <input type="number" id="cfg-max-dl" min="1" />
+                <label>Max Remote Download (MiB, 0 = unlimited)</label>
+                <input type="number" id="cfg-max-dl" min="0" />
               </div>
               <div>
                 <label>Download Timeout (seconds)</label>

@@ -42,8 +42,8 @@ class Settings(BaseModel):
     ffmpeg_timeout_sec: int = Field(default=600, ge=10)
     ffmpeg_hwaccel: Literal["auto", "cuda", "cpu"] = Field(default="auto")
 
-    max_download_mb: int = Field(default=1024, ge=1)
-    max_download_bytes: int | None = Field(default=None, ge=1)
+    max_download_mb: int = Field(default=0, ge=0)
+    max_download_bytes: int | None = Field(default=None, ge=0)
     download_timeout_sec: int = Field(default=120, ge=5)
     allow_private_urls: bool = Field(default=False)
 
@@ -106,7 +106,7 @@ class Settings(BaseModel):
                 if os.getenv("VIDEO_MCP_FFMPEG_HWACCEL", "auto").strip().lower() in {"auto", "cuda", "cpu"}
                 else "auto"
             ),
-            max_download_mb=_env_int("VIDEO_MCP_MAX_DOWNLOAD_MB", 1024),
+            max_download_mb=_env_int("VIDEO_MCP_MAX_DOWNLOAD_MB", 0),
             max_download_bytes=(
                 int(os.environ["VIDEO_MCP_MAX_DOWNLOAD_BYTES"])
                 if os.getenv("VIDEO_MCP_MAX_DOWNLOAD_BYTES")
@@ -141,10 +141,12 @@ class Settings(BaseModel):
         )
 
     @property
-    def effective_max_download_bytes(self) -> int:
+    def effective_max_download_bytes(self) -> int | None:
         if self.max_download_bytes is not None:
-            return self.max_download_bytes
-        return self.max_download_mb * 1024 * 1024
+            return self.max_download_bytes if self.max_download_bytes > 0 else None
+        if self.max_download_mb > 0:
+            return self.max_download_mb * 1024 * 1024
+        return None
 
     def ensure_directories(self) -> None:
         """Create required workspace subdirectories if they do not exist."""

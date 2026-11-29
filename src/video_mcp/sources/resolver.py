@@ -197,7 +197,7 @@ class SourceResolver:
                         f"HTTP {response.status_code} downloading {url}"
                     )
                 content_length = response.headers.get("content-length")
-                if content_length and int(content_length) > max_bytes:
+                if max_bytes is not None and content_length and int(content_length) > max_bytes:
                     raise SourceResolutionError(
                         f"Remote file exceeds max_download_mb ({self.settings.max_download_mb} MiB)"
                     )
@@ -207,7 +207,7 @@ class SourceResolver:
                 with dest.open("wb") as handle:
                     async for chunk in response.aiter_bytes(chunk_size=1024 * 256):
                         total += len(chunk)
-                        if total > max_bytes:
+                        if max_bytes is not None and total > max_bytes:
                             dest.unlink(missing_ok=True)
                             raise SourceResolutionError(
                                 f"Download exceeded max_download_mb ({self.settings.max_download_mb} MiB)"
