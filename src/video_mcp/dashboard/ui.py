@@ -669,6 +669,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <button class="btn btn-green" id="viral-extract-btn" onclick="autoExtractViralClips()">Auto-Extract Top Clips</button>
             <button class="btn btn-sec" id="dialogue-search-btn" onclick="findDialogueMoments()">Dialogue Search Only</button>
           </div>
+          <div id="viral-progress-box" style="display:none;margin-top:12px;padding:12px;border-radius:10px;background:rgba(15,23,42,0.75);border:1px solid var(--border-glow);">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:6px;">
+              <span id="viral-progress-stage" style="font-weight:600;color:var(--cyan);">Preparing...</span>
+              <span class="mono" id="viral-progress-pct">0%</span>
+            </div>
+            <div style="height:8px;background:rgba(15,23,42,0.95);border-radius:999px;overflow:hidden;">
+              <div id="viral-progress-bar" class="shimmer-bar" style="height:100%;width:0%;transition:width 0.35s ease;"></div>
+            </div>
+            <div id="viral-progress-jobs" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;"></div>
+          </div>
           <div id="viral-engagement-bar" style="display:none;margin-top:14px;padding:12px;border-radius:10px;background:rgba(15,23,42,0.65);border:1px solid var(--border);"></div>
           <div id="viral-top-comments" style="display:none;margin-top:10px;"></div>
           <div id="dialogue-results" style="margin-top:14px;"></div>
@@ -970,6 +980,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       lastJobsCache = data.jobs || [];
       renderJobs(lastJobsCache);
       renderPipelineFlow(lastJobsCache);
+      if (typeof renderViralProgressJobs === "function") renderViralProgressJobs(lastJobsCache);
       if (data.system) {
         const enc = data.system.nvenc ? "NVENC" : "libx264";
         document.getElementById("hw-pill").textContent = `${data.system.compute} · ${enc} · ${data.system.voice_provider}`;
@@ -1607,6 +1618,93 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return document.getElementById("dialogue-source").value || null;
     }
 
+    window._viralProgressTimer = null;
+    window._viralTrackedJobIds = [];
+
+    function startViralProgress(stages) {
+      if (window._viralProgressTimer) clearInterval(window._viralProgressTimer);
+      const box = document.getElementById("viral-progress-box");
+      const stageEl = document.getElementById("viral-progress-stage");
+      const pctEl = document.getElementById("viral-progress-pct");
+      const barEl = document.getElementById("viral-progress-bar");
+      box.style.display = "block";
+      let pct = 8;
+      let stepIdx = 0;
+      const update = () => {
+        stageEl.textContent = stages[Math.min(stepIdx, stages.length - 1)];
+        pctEl.textContent = `${Math.round(pct)}%`;
+        barEl.style.width = `${Math.round(pct)}%`;
+      };
+      update();
+      window._viralProgressTimer = setInterval(() => {
+        if (pct < 88) {
+          pct += Math.max(1.5, (90 - pct) * 0.12);
+          if (pct > 25 && stepIdx < 1) stepIdx = 1;
+          if (pct > 52 && stepIdx < 2) stepIdx = 2;
+          if (pct > 74 && stepIdx < 3) stepIdx = 3;
+          update();
+        }
+      }, 600);
+    }
+
+    function stopViralProgress(finalStage, finalPct, keepVisible) {
+      if (window._viralProgressTimer) {
+        clearInterval(window._viralProgressTimer);
+        window._viralProgressTimer = null;
+      }
+      const box = document.getElementById("viral-progress-box");
+      const stageEl = document.getElementById("viral-progress-stage");
+      const pctEl = document.getElementById("viral-progress-pct");
+      const barEl = document.getElementById("viral-progress-bar");
+      stageEl.textContent = finalStage;
+      pctEl.textContent = `${Math.round(finalPct)}%`;
+      barEl.style.width = `${Math.round(finalPct)}%`;
+      if (!keepVisible) {
+        setTimeout(() => {
+          if (!window._viralProgressTimer && !window._viralTrackedJobIds.length) {
+            box.style.display = "none";
+          }
+        }, 2200);
+      }
+    }
+
+    function renderViralProgressJobs(jobs) {
+      const ids = window._viralTrackedJobIds || [];
+      const container = document.getElementById("viral-progress-jobs");
+      if (!container || !ids.length) return;
+      const tracked = ids.map(id => (jobs || []).find(j => j.job_id === id)).filter(Boolean);
+      if (!tracked.length) return;
+      const box = document.getElementById("viral-progress-box");
+      box.style.display = "block";
+      const totalPct = tracked.reduce((acc, j) => {
+        if (["ready_for_review", "pending_approval", "approved", "published"].includes(j.status)) return acc + 100;
+        return acc + Number(j.progress_pct || 0);
+      }, 0) / tracked.length;
+      const doneCount = tracked.filter(j => ["ready_for_review", "pending_approval", "approved", "published"].includes(j.status)).length;
+      const failCount = tracked.filter(j => ["failed", "cancelled"].includes(j.status)).length;
+      if (!window._viralProgressTimer) {
+        document.getElementById("viral-progress-stage").textContent =
+          doneCount + failCount >= tracked.length
+            ? `Finished ${doneCount}/${tracked.length} viral clip(s)`
+            : `Rendering viral clips (${doneCount}/${tracked.length} complete)...`;
+        document.getElementById("viral-progress-pct").textContent = `${Math.round(totalPct)}%`;
+        document.getElementById("viral-progress-bar").style.width = `${Math.round(totalPct)}%`;
+      }
+      container.innerHTML = tracked.map(j => {
+        const pct = ["ready_for_review", "pending_approval", "approved", "published"].includes(j.status) ? 100 : Math.round(j.progress_pct || 0);
+        const eta = j.status === "rendering" ? ` · ${computeEtaText(j)}` : "";
+        return `<div style="padding:7px 10px;border-radius:8px;background:rgba(8,13,28,0.75);border:1px solid var(--border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:4px;">
+            <span><strong>${escHtml(j.title)}</strong> <span class="badge b-${j.status}">${j.status.replaceAll("_", " ")}</span></span>
+            <span class="mono">${escHtml(j.progress_stage || j.status)}${eta} (${pct}%)</span>
+          </div>
+          <div style="height:6px;background:rgba(15,23,42,0.9);border-radius:999px;overflow:hidden;">
+            <div class="${j.status === "rendering" ? "shimmer-bar" : ""}" style="height:100%;width:${pct}%;background:linear-gradient(90deg,#06b6d4,#3b82f6);transition:width 0.3s;"></div>
+          </div>
+        </div>`;
+      }).join("");
+    }
+
     async function analyzeViralClips() {
       const sourceId = await resolveViralSourceId();
       const query = document.getElementById("dialogue-query").value.trim() || null;
@@ -1623,6 +1721,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       btn.disabled = true;
       statusEl.textContent = "Analyzing comments, heatmap, dialogue & scenes...";
+      startViralProgress([
+        "Scanning YouTube comments, likes & heatmap...",
+        "Transcribing spoken dialogue (Whisper)...",
+        "Detecting action scenes & audio spikes (FFmpeg)...",
+        "Scoring & ranking top viral moments...",
+      ]);
       try {
         const res = await fetch(`/api/sources/${sourceId}/analyze_viral`, {
           method: "POST",
@@ -1639,12 +1743,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const data = await res.json();
         if (!res.ok) {
           statusEl.textContent = "Analysis failed";
+          stopViralProgress(`Analysis failed: ${data.error || res.status}`, 0, false);
           showToast(`Error: ${data.error || res.status}`);
           return;
         }
         renderViralEngagement(data.video_engagement, data.top_comments);
         window._viralMoments = data.moments || [];
         statusEl.textContent = `${data.moment_count || 0} viral moment(s)`;
+        stopViralProgress(`Found ${data.moment_count || 0} viral moment(s)`, 100, false);
         if (!window._viralMoments.length) {
           outEl.innerHTML = `<div style="color:var(--muted);font-size:13px;">No viral highlights detected. Try clearing the filter or enabling Scene Detection.</div>`;
           return;
@@ -1669,6 +1775,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         `).join("");
       } catch (err) {
         statusEl.textContent = "Analysis error";
+        stopViralProgress("Analysis error", 0, false);
         showToast(String(err));
       } finally {
         btn.disabled = false;
@@ -1684,7 +1791,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return;
       }
       btn.disabled = true;
+      window._viralTrackedJobIds = [];
+      document.getElementById("viral-progress-jobs").innerHTML = "";
       statusEl.textContent = "Extracting & queuing top viral clips...";
+      startViralProgress([
+        "Analyzing YouTube comments, likes & heatmap...",
+        "Transcribing dialogue (Whisper)...",
+        "Detecting viral action scenes & audio peaks...",
+        "Queuing top viral clips for rendering...",
+      ]);
       try {
         const res = await fetch(`/api/sources/${sourceId}/extract_viral`, {
           method: "POST",
@@ -1709,15 +1824,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const data = await res.json();
         if (!res.ok) {
           statusEl.textContent = "Extraction failed";
+          stopViralProgress(`Extraction failed: ${data.error || res.status}`, 0, false);
           showToast(`Error: ${data.error || res.status}`);
           return;
         }
         renderViralEngagement(data.video_engagement, []);
+        window._viralTrackedJobIds = (data.jobs || []).map(j => j.job_id);
         statusEl.textContent = `Queued ${data.extracted_count || 0} viral clip(s)`;
+        stopViralProgress(`Queued ${data.extracted_count || 0} viral clip(s) — rendering live...`, 10, true);
         showToast(`Queued ${data.extracted_count || 0} viral clip(s) for rendering`);
         await refreshAll();
       } catch (err) {
         statusEl.textContent = "Extraction error";
+        stopViralProgress("Extraction error", 0, false);
         showToast(String(err));
       } finally {
         btn.disabled = false;
