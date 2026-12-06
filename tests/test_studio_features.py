@@ -304,6 +304,79 @@ class TestStudioFeatures(unittest.TestCase):
 
         asyncio.run(_run())
 
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe required")
+    def test_thumbnail_normalizes_anamorphic_sar_and_avoids_black_fade_in(self) -> None:
+        from PIL import Image, ImageStat
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                # 1) Anamorphic video: coded 320x360 with SAR 2:1 -> true display size 640x360 (16:9)
+                anamorphic = tmp_path / "anamorphic.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y",
+                        "-f", "lavfi", "-i", "testsrc=duration=1.0:size=320x360:rate=24",
+                        "-vf", "setsar=2/1",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(anamorphic),
+                    ],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                # 2) Video with black opening (0..1.0s) followed by sharp colorful testsrc (1.0..3.0s)
+                fade_clip = tmp_path / "black_intro.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y",
+                        "-f", "lavfi", "-i", "color=c=black:s=640x360:d=1.0:r=24",
+                        "-f", "lavfi", "-i", "testsrc2=duration=2.0:size=640x360:rate=24",
+                        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                        "-map", "[v]",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(fade_clip),
+                    ],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+
+                cfg = Settings(
+                    workspace_dir=tmp_path / "ws",
+                    db_path=tmp_path / "ws" / "video.db",
+                    release_dir=tmp_path / "rel",
+                    allowed_local_roots=[tmp_path],
+                )
+                app = AppContext.create(cfg)
+                try:
+                    out_sar = tmp_path / "sar_thumb.jpg"
+                    await app.pipeline.generate_thumbnail(anamorphic, out_sar, timestamp_sec=0.4)
+                    with Image.open(out_sar) as im:
+                        # Must be normalized to 640x360 (16:9), not stretched 320x360
+                        self.assertEqual(im.size, (640, 360))
+                        self.assertEqual(im.format, "JPEG")
+
+                    out_best = tmp_path / "best_thumb.jpg"
+                    await app.pipeline.generate_thumbnail(fade_clip, out_best, timestamp_sec=None)
+                    with Image.open(out_best) as im:
+                        self.assertEqual(im.size, (640, 360))
+                        mean_luma = ImageStat.Stat(im.convert("L")).mean[0]
+                        # Must have skipped the black intro and picked a bright detailed frame
+                        self.assertGreater(mean_luma, 35.0)
+                finally:
+                    app.close()
+
+        asyncio.run(_run())
+
+    def test_dashboard_thumbnail_css_prevents_flexbox_stretching(self) -> None:
+        from video_mcp.dashboard.ui import DASHBOARD_HTML
+
+        self.assertIn(".thumbs { display: flex;", DASHBOARD_HTML)
+        self.assertIn("align-items: flex-start;", DASHBOARD_HTML)
+        self.assertIn("object-fit: contain;", DASHBOARD_HTML)
+        self.assertIn("width: auto; height: auto;", DASHBOARD_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

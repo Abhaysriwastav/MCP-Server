@@ -597,15 +597,23 @@ class VideoPipeline:
                 )
             )
 
-            # Generate a review thumbnail for each rendered format
+            # Generate a high-quality, aspect-ratio-true review thumbnail for each rendered format
             thumb_path = thumb_dir / f"{kind}_thumb.jpg"
-            await self.generate_thumbnail(out_path, thumb_path, timestamp_sec=0.5)
+            await self.generate_thumbnail(out_path, thumb_path, timestamp_sec=None)
+            thumb_w, thumb_h = w, h
+            try:
+                from PIL import Image
+
+                with Image.open(thumb_path) as _tim:
+                    thumb_w, thumb_h = _tim.size
+            except Exception:
+                pass
             artifacts.append(
                 self._make_artifact(
                     kind="thumbnail",
                     path=thumb_path,
                     mime_type="image/jpeg",
-                    metadata={"for_rendition": kind, "width": w, "height": h},
+                    metadata={"for_rendition": kind, "width": thumb_w, "height": thumb_h},
                 )
             )
 
@@ -669,26 +677,169 @@ class VideoPipeline:
         )
         return artifacts
 
+    @staticmethod
+    def _score_thumbnail_frame(image_path: Path) -> float:
+        """Score a candidate frame by sharpness, contrast, exposure, and color richness."""
+        from PIL import Image, ImageFilter, ImageStat
+
+        with Image.open(image_path) as raw:
+            img = raw.convert("RGB")
+            img.thumbnail((320, 320))
+            gray = img.convert("L")
+            gray_stat = ImageStat.Stat(gray)
+            mean_luma = float(gray_stat.mean[0])
+            std_luma = float(gray_stat.stddev[0])
+
+            # Strongly penalize near-black fade-ins and blown-out white frames
+            exposure_gate = 0.12 if (mean_luma < 18.0 or mean_luma > 240.0) else 1.0
+            exposure_score = max(0.0, 1.0 - abs(mean_luma - 128.0) / 140.0)
+            contrast_score = min(std_luma, 75.0) / 75.0
+
+            edges = gray.filter(ImageFilter.FIND_EDGES)
+            edge_std = float(ImageStat.Stat(edges).stddev[0])
+            sharpness_score = min(edge_std, 60.0) / 60.0
+
+            sat_channel = img.convert("HSV").split()[1]
+            sat_mean = float(ImageStat.Stat(sat_channel).mean[0])
+            color_score = min(sat_mean, 120.0) / 120.0
+
+            return (
+                sharpness_score * 0.55
+                + contrast_score * 0.25
+                + color_score * 0.12
+                + exposure_score * 0.08
+            ) * exposure_gate
+
+    @staticmethod
+    def _save_crisp_jpeg(source_png: Path, output_path: Path) -> None:
+        """Encode a lossless PNG frame into a crisp 4:4:4 JPEG without altering aspect ratio."""
+        from PIL import Image, ImageFilter
+
+        with Image.open(source_png) as raw:
+            rgb = raw.convert("RGB")
+            # Gentle unsharp mask preserves fine detail without halos or artifacts
+            crisp = rgb.filter(ImageFilter.UnsharpMask(radius=1.0, percent=40, threshold=3))
+            crisp.save(
+                output_path,
+                format="JPEG",
+                quality=95,
+                subsampling=0,
+                optimize=True,
+            )
+
     async def generate_thumbnail(
-        self, video_path: Path, output_path: Path, timestamp_sec: float = 0.5
+        self,
+        video_path: Path,
+        output_path: Path,
+        timestamp_sec: float | None = 0.5,
     ) -> Path:
-        """Extract a single JPEG preview frame at `timestamp_sec` (falls back to frame 0)."""
+        """Extract a crisp, aspect-ratio-true JPEG thumbnail.
+
+        - Normalizes non-square pixel aspect ratios (`SAR != 1:1`) via Lanczos scaling
+          so thumbnails are never stretched.
+        - When `timestamp_sec` is `None`, samples multiple candidate frames across the
+          video and picks the sharpest, best-exposed frame (avoiding black fade-ins).
+        - Encodes via lossless PNG -> Pillow JPEG (quality=95, 4:4:4 subsampling=0)
+          for sharp detail without FFmpeg MJPEG blockiness.
+        """
+        import tempfile
+
         output_path.parent.mkdir(parents=True, exist_ok=True)
         probe = await self.runner.probe(video_path)
-        duration = probe.get("duration_sec") or 1.0
-        ts = min(max(0.0, timestamp_sec), max(0.0, duration - 0.1))
-        args = [
-            "-ss",
-            f"{ts:.3f}",
-            "-i",
-            str(video_path),
-            "-frames:v",
-            "1",
-            "-q:v",
-            "2",
-            str(output_path),
-        ]
-        await self.runner.run_ffmpeg(args)
+        duration = float(probe.get("duration_sec") or 1.0)
+        max_ts = max(0.0, duration - 0.05)
+
+        if timestamp_sec is not None:
+            candidate_times = [min(max(0.0, float(timestamp_sec)), max_ts)]
+        elif duration <= 0.6:
+            candidate_times = [min(duration * 0.5, max_ts)]
+        elif duration <= 2.5:
+            candidate_times = [min(duration * frac, max_ts) for frac in (0.20, 0.50, 0.80)]
+        else:
+            candidate_times = [
+                min(duration * frac, max_ts) for frac in (0.15, 0.32, 0.50, 0.68, 0.82)
+            ]
+
+        # Normalize pixel aspect ratio (SAR -> 1:1) with Lanczos so display aspect ratio is exact
+        vf_sar = "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2:flags=lanczos,setsar=1"
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="thumb_") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                extracted: list[Path] = []
+                for idx, ts in enumerate(candidate_times):
+                    png_path = tmp_root / f"cand_{idx}.png"
+                    args = [
+                        "-ss",
+                        f"{ts:.3f}",
+                        "-i",
+                        str(video_path),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        vf_sar,
+                        "-vcodec",
+                        "png",
+                        str(png_path),
+                    ]
+                    try:
+                        await self.runner.run_ffmpeg(args)
+                        if png_path.is_file() and png_path.stat().st_size > 0:
+                            extracted.append(png_path)
+                    except Exception:
+                        continue
+
+                if not extracted:
+                    # Fallback to frame 0 if seeking failed
+                    png_path = tmp_root / "fallback.png"
+                    await self.runner.run_ffmpeg(
+                        [
+                            "-i",
+                            str(video_path),
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            vf_sar,
+                            "-vcodec",
+                            "png",
+                            str(png_path),
+                        ]
+                    )
+                    if png_path.is_file() and png_path.stat().st_size > 0:
+                        extracted.append(png_path)
+
+                if extracted:
+                    best_png = (
+                        extracted[0]
+                        if len(extracted) == 1
+                        else await asyncio.to_thread(
+                            max, extracted, key=self._score_thumbnail_frame
+                        )
+                    )
+                    await asyncio.to_thread(self._save_crisp_jpeg, best_png, output_path)
+                    return output_path
+        except Exception:
+            pass
+
+        # Safe direct FFmpeg fallback if Pillow is unavailable
+        ts = candidate_times[0]
+        await self.runner.run_ffmpeg(
+            [
+                "-ss",
+                f"{ts:.3f}",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                vf_sar,
+                "-q:v",
+                "1",
+                "-qmin",
+                "1",
+                str(output_path),
+            ]
+        )
         return output_path
 
     async def _concat_sources(

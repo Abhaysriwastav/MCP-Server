@@ -355,10 +355,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     input[type="text"], input[type="number"], textarea { width: 100%; }
     .hidden { display: none; }
-    .thumbs { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
-    .thumbs img {
-      max-width: 210px; border-radius: 10px; border: 1px solid var(--border);
-      box-shadow: 0 10px 22px rgba(0, 0, 0, 0.45);
+    .thumbs { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-start; margin-top: 8px; }
+    .thumb-card {
+      display: flex; flex-direction: column; gap: 6px;
+      background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border);
+      border-radius: 12px; padding: 8px; box-shadow: 0 10px 22px rgba(0, 0, 0, 0.45);
+    }
+    .thumbs img, .thumb-card img {
+      display: block; width: auto; height: auto;
+      max-width: 280px; max-height: 280px;
+      object-fit: contain; border-radius: 8px; background: #000;
+      border: 1px solid var(--border);
+    }
+    .thumb-meta {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      font-size: 11px; color: var(--muted);
     }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
     .toast {
@@ -2151,7 +2162,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           ${(job.artifacts || []).map(a => `<li class="mono">${a.kind}: <a href="/api/files?path=${encodeURIComponent(a.path)}" target="_blank" style="color:#60a5fa">${a.path}</a> (${(a.size_bytes/1024).toFixed(1)} KB)</li>`).join("")}
         </ul>
         ${videos.length ? `<div style="margin-top:12px;"><strong>Rendered Video Preview:</strong><div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;">${videos.map(v => `<div><div class="mono" style="margin-bottom:4px;color:var(--muted)">${v.kind} (${v.metadata?.width || ''}x${v.metadata?.height || ''})</div><video controls preload="metadata" style="max-width:340px;max-height:360px;border-radius:10px;border:1px solid var(--border);background:#000;box-shadow:0 12px 26px rgba(0,0,0,0.5)" src="/api/files?path=${encodeURIComponent(v.path)}"></video></div>`).join("")}</div></div>` : ""}
-        ${thumbs.length ? `<div style="margin-top:12px;"><strong>Preview Thumbnails:</strong><div class="thumbs">${thumbs.map(t => `<img src="/api/files?path=${encodeURIComponent(t.path)}" alt="${t.kind}" />`).join("")}</div></div>` : ""}
+        ${thumbs.length ? `<div style="margin-top:12px;"><strong>Preview Thumbnails:</strong><div class="thumbs">${thumbs.map(t => {
+          const url = `/api/files?path=${encodeURIComponent(t.path)}`;
+          const label = (t.metadata && t.metadata.for_rendition) ? t.metadata.for_rendition.replace("video_", "") : t.kind;
+          const dims = (t.metadata && t.metadata.width && t.metadata.height) ? `${t.metadata.width}x${t.metadata.height}` : "";
+          return `<div class="thumb-card"><a href="${url}" target="_blank" title="Open full-resolution thumbnail"><img src="${url}" alt="${label} thumbnail" loading="lazy" /></a><div class="thumb-meta"><span class="mono">${label}${dims ? ` (${dims})` : ""}</span><a href="${url}" download="${label}_thumb.jpg" style="color:#60a5fa;text-decoration:none;">Download</a></div></div>`;
+        }).join("")}</div></div>` : ""}
         ${socialMeta ? `<div style="margin-top:14px;padding:12px;border-radius:10px;background:rgba(15,23,42,0.7);border:1px solid var(--border);">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
             <strong>Social Kit (Chapters, Viral Titles &amp; Copy)</strong>
