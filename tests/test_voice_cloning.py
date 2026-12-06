@@ -433,6 +433,168 @@ class TestVoiceCloning(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_translate_text_chunks_long_script_without_490_char_truncation(self) -> None:
+        from video_mcp.media.translator import split_text_chunks, translate_text
+
+        long_script = " ".join(
+            f"Sentence number {i} explains an exciting gameplay moment in detail."
+            for i in range(1, 25)
+        )
+        self.assertGreater(len(long_script), 1200)
+        chunks = split_text_chunks(long_script, max_chars=420)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertTrue(all(len(c) <= 420 for c in chunks))
+
+        seen_chunks: list[str] = []
+
+        async def _fake_google(client: object, chunk: str, tgt: str, src: str) -> str:
+            seen_chunks.append(chunk)
+            return f"[{tgt}] {chunk}"
+
+        with patch("video_mcp.media.translator._translate_chunk_google", side_effect=_fake_google):
+            out = asyncio.run(translate_text(long_script, target_language="es", source_language="en"))
+
+        self.assertEqual(len(seen_chunks), len(chunks))
+        self.assertIn("Sentence number 24", out)
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe required")
+    def test_voice_cloner_chunks_long_text_and_concatenates_wav(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            cfg = Settings(
+                workspace_dir=tmp_path / "ws",
+                db_path=tmp_path / "ws" / "test.db",
+                allowed_local_roots=[tmp_path],
+                release_dir=tmp_path / "ws" / "releases",
+                voice_provider="coqui",
+            )
+            app = AppContext.create(cfg)
+            seen_texts: list[str] = []
+
+            async def _fake_single(
+                text: str,
+                output_path: Path,
+                reference_audio_path: Path | None = None,
+                voice_id: str | None = None,
+                language: str = "en",
+            ) -> Path:
+                seen_texts.append(text)
+                _write_sine_wav(output_path, duration_sec=0.35)
+                return output_path
+
+            long_text = " ".join(
+                f"This is spoken sentence {i} for a longer video clip."
+                for i in range(1, 16)
+            )
+            self.assertGreater(len(long_text), 600)
+            out_wav = tmp_path / "chunked.wav"
+            try:
+                with patch.object(app.voice_cloner, "_synthesize_single", side_effect=_fake_single):
+                    asyncio.run(app.voice_cloner.synthesize(long_text, out_wav, language="en"))
+                self.assertGreaterEqual(len(seen_texts), 3)
+                self.assertTrue(all(len(t) <= 220 for t in seen_texts))
+                self.assertTrue(out_wav.is_file())
+                with wave.open(str(out_wav), "rb") as wf:
+                    dur = wf.getnframes() / wf.getframerate()
+                self.assertGreater(dur, 1.0)
+            finally:
+                app.close()
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe required")
+    def test_long_video_synced_dubbing_preserves_full_duration_and_syncs_turns(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp).resolve()
+                input_dir = tmp_path / "inputs"
+                input_dir.mkdir()
+                clip_path = input_dir / "longer.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc=duration=4.0:size=640x360:rate=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=4.0",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        str(clip_path),
+                    ],
+                    check=True,
+                )
+
+                cfg = Settings(
+                    workspace_dir=tmp_path / "ws",
+                    db_path=tmp_path / "ws" / "test.db",
+                    allowed_local_roots=[input_dir, tmp_path / "ws"],
+                    release_dir=tmp_path / "ws" / "releases",
+                )
+                app = AppContext.create(cfg)
+                try:
+                    sid = (await ingest.ingest_source(app, str(clip_path)))["source"]["source_id"]
+                    created = editing.create_edit_job(
+                        app,
+                        title="Synced Long Dub",
+                        source_ids=[sid],
+                        operations=[
+                            {
+                                "op": "voice_clone",
+                                "target_language": "es",
+                                "keep_background_audio": True,
+                            }
+                        ],
+                        output_profile="landscape_16x9",
+                    )
+                    job_id = created["job"]["job_id"]
+
+                    # Two spoken turns separated by a 1.9s pause (simulating a longer video with gaps)
+                    mock_segments = [
+                        TranscriptSegment(start=0.2, end=0.9, text="First opening line"),
+                        TranscriptSegment(start=2.8, end=3.5, text="Second closing line"),
+                    ]
+                    translated_segments = [
+                        TranscriptSegment(start=0.2, end=0.9, text="Primera linea inicial"),
+                        TranscriptSegment(start=2.8, end=3.5, text="Segunda linea final"),
+                    ]
+
+                    async def _fake_synthesize(
+                        text: str,
+                        output_path: Path,
+                        reference_audio_path: Path | None = None,
+                        voice_id: str | None = None,
+                        language: str = "en",
+                    ) -> Path:
+                        _write_sine_wav(output_path, duration_sec=0.5)
+                        return output_path
+
+                    with (
+                        patch.object(
+                            app.transcriber,
+                            "transcribe_media",
+                            new=AsyncMock(return_value=mock_segments),
+                        ),
+                        patch(
+                            "video_mcp.media.pipeline.translate_segments",
+                            new=AsyncMock(return_value=translated_segments),
+                        ),
+                        patch.object(
+                            app.voice_cloner,
+                            "synthesize",
+                            side_effect=_fake_synthesize,
+                        ) as mock_syn,
+                    ):
+                        rendered = await editing.render_edit_job(app, job_id)
+                        self.assertEqual(mock_syn.call_count, 2)
+
+                    v_art = next(a for a in rendered["job"]["artifacts"] if a["kind"] == "video_16x9")
+                    dub_art = next(a for a in rendered["job"]["artifacts"] if a["kind"] == "voice_dub")
+                    self.assertEqual(dub_art["metadata"]["language"], "es")
+                    # Video must NOT be truncated to 0.5s or 1.0s — must stay full ~4.0s
+                    self.assertGreaterEqual(float(v_art["metadata"]["probe"]["duration_sec"]), 3.8)
+                    with wave.open(dub_art["path"], "rb") as wf:
+                        dub_dur = wf.getnframes() / wf.getframerate()
+                    self.assertGreaterEqual(dub_dur, 3.8)
+                finally:
+                    app.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

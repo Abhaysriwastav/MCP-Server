@@ -403,30 +403,94 @@ class VideoPipeline:
                     )
                 ref_audio_path = Path(ref_src.local_path)
             elif self.voice_cloner.settings.voice_provider in {"coqui", "omnivoice"} and has_audio:
+                ref_start = float(cached_segments[0].start) if cached_segments else 0.0
                 ref_audio_path = await self.voice_cloner.extract_reference_sample(
-                    pre_caption_path, job_dir / "voice_reference.wav"
+                    pre_caption_path,
+                    job_dir / "voice_reference.wav",
+                    start_sec=max(0.0, ref_start),
                 )
 
             _report(30.0, "Cloning AI voice")
             dub_lang = (v_op.target_language or v_op.language).strip()
-            if v_op.target_language and v_op.target_language.lower() != v_op.language.lower():
+            if v_op.target_language:
                 _report(34.0, f"Translating to {dub_lang}")
-                script_text = await translate_text(
-                    script_text, target_language=dub_lang, source_language=v_op.language
+                # Use auto-detection when source & target share default 'en' (e.g. non-English video dubbed to English)
+                src_lang = (
+                    "auto"
+                    if v_op.language.strip().lower() == dub_lang.lower()
+                    else v_op.language
                 )
                 if cached_segments:
                     cached_segments = await translate_segments(
-                        cached_segments, target_language=dub_lang, source_language=v_op.language
+                        cached_segments, target_language=dub_lang, source_language=src_lang
+                    )
+                if v_op.script_text and v_op.script_text.strip():
+                    script_text = await translate_text(
+                        script_text, target_language=dub_lang, source_language=src_lang
+                    )
+                elif cached_segments:
+                    script_text = " ".join(
+                        s.text.strip() for s in cached_segments if s.text.strip()
                     )
 
             dub_wav = job_dir / "ai_voice_dub.wav"
-            await self.voice_cloner.synthesize(
-                text=script_text,
-                output_path=dub_wav,
-                reference_audio_path=ref_audio_path,
-                voice_id=v_op.voice_id,
-                language=dub_lang,
-            )
+            pre_probe = await self.runner.probe(pre_caption_path)
+            video_dur = float(pre_probe.get("duration_sec") or 0.0)
+
+            if not (v_op.script_text and v_op.script_text.strip()) and cached_segments:
+                turns = self._group_dub_turns(cached_segments)
+                if len(turns) == 1 and turns[0][0] <= 0.25:
+                    await self.voice_cloner.synthesize(
+                        text=turns[0][2],
+                        output_path=dub_wav,
+                        reference_audio_path=ref_audio_path,
+                        voice_id=v_op.voice_id,
+                        language=dub_lang,
+                    )
+                elif turns:
+                    import tempfile
+
+                    with tempfile.TemporaryDirectory(prefix="dub_turns_") as tmp_dir:
+                        tmp_root = Path(tmp_dir)
+                        turns_with_wavs: list[tuple[float, float, Path]] = []
+                        total_turns = len(turns)
+                        for idx, (t_start, t_end, t_text) in enumerate(turns):
+                            await _checkpoint()
+                            pct = 36.0 + (20.0 * idx / max(total_turns, 1))
+                            _report(
+                                pct,
+                                f"Dubbing segment {idx + 1}/{total_turns} ({dub_lang})",
+                            )
+                            seg_wav = tmp_root / f"turn_{idx:04d}.wav"
+                            await self.voice_cloner.synthesize(
+                                text=t_text,
+                                output_path=seg_wav,
+                                reference_audio_path=ref_audio_path,
+                                voice_id=v_op.voice_id,
+                                language=dub_lang,
+                            )
+                            turns_with_wavs.append((t_start, t_end, seg_wav))
+                        await self._assemble_synced_dub_wav(
+                            turns_with_wavs=turns_with_wavs,
+                            output_wav=dub_wav,
+                            total_duration_sec=max(video_dur, turns[-1][1]),
+                        )
+                else:
+                    await self.voice_cloner.synthesize(
+                        text=script_text,
+                        output_path=dub_wav,
+                        reference_audio_path=ref_audio_path,
+                        voice_id=v_op.voice_id,
+                        language=dub_lang,
+                    )
+            else:
+                await self.voice_cloner.synthesize(
+                    text=script_text,
+                    output_path=dub_wav,
+                    reference_audio_path=ref_audio_path,
+                    voice_id=v_op.voice_id,
+                    language=dub_lang,
+                )
             artifacts.append(
                 self._make_artifact(
                     kind="voice_dub",
@@ -434,7 +498,7 @@ class VideoPipeline:
                     mime_type="audio/wav",
                     metadata={
                         "provider": self.voice_cloner.settings.voice_provider,
-                        "language": v_op.language,
+                        "language": dub_lang,
                     },
                 )
             )
@@ -1366,6 +1430,121 @@ class VideoPipeline:
             await self.runner.run_ffmpeg(args, progress_cb=batch_cb, duration_sec=duration_sec)
             current_in = batch_out
 
+    @staticmethod
+    def _group_dub_turns(
+        segments: list[TranscriptSegment],
+        max_gap_sec: float = 0.75,
+        max_chars: int = 200,
+    ) -> list[tuple[float, float, str]]:
+        """Group consecutive transcript segments into timed spoken turns for synced dubbing."""
+        turns: list[tuple[float, float, str]] = []
+        for seg in segments:
+            text = seg.text.strip()
+            if not text:
+                continue
+            start = max(0.0, float(seg.start))
+            end = max(start + 0.1, float(seg.end))
+            if not turns:
+                turns.append((start, end, text))
+                continue
+            prev_start, prev_end, prev_text = turns[-1]
+            gap = start - prev_end
+            if gap <= max_gap_sec and len(prev_text) + 1 + len(text) <= max_chars:
+                turns[-1] = (prev_start, max(prev_end, end), f"{prev_text} {text}")
+            else:
+                turns.append((start, end, text))
+        return turns
+
+    async def _assemble_synced_dub_wav(
+        self,
+        turns_with_wavs: list[tuple[float, float, Path]],
+        output_wav: Path,
+        total_duration_sec: float,
+    ) -> Path:
+        """Place synthesized turn WAVs onto a full-duration synced PCM timeline."""
+        import array
+        import tempfile
+        import wave
+
+        sample_rate = 24000
+        total_samples = max(int(max(total_duration_sec, 0.5) * sample_rate), sample_rate // 2)
+        timeline = array.array("h", [0]) * total_samples
+        cursor = 0
+
+        with tempfile.TemporaryDirectory(prefix="dub_sync_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            for idx, (t_start, t_end, wav_path) in enumerate(turns_with_wavs):
+                norm_wav = tmp_root / f"norm_{idx:04d}.wav"
+                await self.runner.run_ffmpeg(
+                    [
+                        "-i",
+                        str(wav_path),
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        str(sample_rate),
+                        "-c:a",
+                        "pcm_s16le",
+                        str(norm_wav),
+                    ]
+                )
+                with wave.open(str(norm_wav), "rb") as wf:
+                    raw_frames = wf.readframes(wf.getnframes())
+                seg_samples = array.array("h")
+                seg_samples.frombytes(raw_frames)
+                if not seg_samples:
+                    continue
+
+                seg_dur = len(seg_samples) / sample_rate
+                next_start = (
+                    turns_with_wavs[idx + 1][0]
+                    if idx + 1 < len(turns_with_wavs)
+                    else max(total_duration_sec, t_end)
+                )
+                available = max(0.4, next_start - t_start)
+
+                # Gently speed up (up to 1.25x) if translated speech runs noticeably longer than its slot
+                if seg_dur > available * 1.15 and available > 0.5:
+                    tempo = min(1.25, max(1.02, seg_dur / available))
+                    sped_wav = tmp_root / f"sped_{idx:04d}.wav"
+                    try:
+                        await self.runner.run_ffmpeg(
+                            [
+                                "-i",
+                                str(norm_wav),
+                                "-af",
+                                f"atempo={tempo:.3f}",
+                                "-ac",
+                                "1",
+                                "-ar",
+                                str(sample_rate),
+                                "-c:a",
+                                "pcm_s16le",
+                                str(sped_wav),
+                            ]
+                        )
+                        with wave.open(str(sped_wav), "rb") as wf:
+                            seg_samples = array.array("h")
+                            seg_samples.frombytes(wf.readframes(wf.getnframes()))
+                    except Exception:
+                        pass
+
+                start_idx = max(int(t_start * sample_rate), cursor)
+                end_idx = start_idx + len(seg_samples)
+                if end_idx > len(timeline):
+                    timeline.extend([0] * (end_idx - len(timeline)))
+                timeline[start_idx:end_idx] = seg_samples
+                cursor = end_idx + int(0.04 * sample_rate)
+
+        output_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(output_wav), "wb") as out_wf:
+            out_wf.setnchannels(1)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(sample_rate)
+            out_wf.writeframes(timeline.tobytes())
+        return output_wav
+
     async def _apply_voice_dub(
         self,
         input_path: Path,
@@ -1374,7 +1553,11 @@ class VideoPipeline:
         keep_background_audio: bool,
         has_audio: bool,
     ) -> None:
-        """Replace original voice (or mix over ducked original audio) with cloned AI audio."""
+        """Replace original voice (or mix over ducked original audio) preserving full video duration."""
+        probe = await self.runner.probe(input_path)
+        video_dur = float(probe.get("duration_sec") or 0.0)
+        trim_expr = f",atrim=0:{video_dur:.3f},asetpts=PTS-STARTPTS" if video_dur > 0.0 else ""
+
         if keep_background_audio and has_audio:
             args = [
                 "-i",
@@ -1382,7 +1565,8 @@ class VideoPipeline:
                 "-i",
                 str(dub_audio_path),
                 "-filter_complex",
-                "[0:a]volume=0.12[bg];[1:a]aresample=48000[fg];[bg][fg]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+                f"[0:a]volume=0.14[bg];[1:a]aresample=48000,apad{trim_expr}[fg];"
+                "[bg][fg]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]",
                 "-map",
                 "0:v",
                 "-map",
@@ -1393,7 +1577,6 @@ class VideoPipeline:
                 "aac",
                 "-b:a",
                 "192k",
-                "-shortest",
                 "-movflags",
                 "+faststart",
                 str(output_path),
@@ -1404,17 +1587,18 @@ class VideoPipeline:
                 str(input_path),
                 "-i",
                 str(dub_audio_path),
+                "-filter_complex",
+                f"[1:a]aresample=48000,apad{trim_expr}[aout]",
                 "-map",
                 "0:v",
                 "-map",
-                "1:a",
+                "[aout]",
                 "-c:v",
                 "copy",
                 "-c:a",
                 "aac",
                 "-b:a",
                 "192k",
-                "-shortest",
                 "-movflags",
                 "+faststart",
                 str(output_path),

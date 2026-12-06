@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import threading
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,7 @@ import httpx
 
 from video_mcp.config import Settings
 from video_mcp.media.ffmpeg_runner import FFmpegRunner
+from video_mcp.media.translator import split_text_chunks
 
 
 class VoiceCloneError(RuntimeError):
@@ -133,11 +136,18 @@ class VoiceCloner:
             return self._tts
 
     async def extract_reference_sample(
-        self, media_path: Path, output_wav: Path, max_sec: float = 12.0
+        self,
+        media_path: Path,
+        output_wav: Path,
+        max_sec: float = 12.0,
+        start_sec: float = 0.0,
     ) -> Path:
         """Extract a clean mono WAV voice sample from `media_path` for zero-shot cloning."""
         output_wav.parent.mkdir(parents=True, exist_ok=True)
-        await self.runner.run_ffmpeg(
+        args: list[str] = []
+        if start_sec > 0.05:
+            args.extend(["-ss", f"{start_sec:.3f}"])
+        args.extend(
             [
                 "-i",
                 str(media_path),
@@ -151,7 +161,81 @@ class VoiceCloner:
                 str(output_wav),
             ]
         )
+        await self.runner.run_ffmpeg(args)
         return output_wav
+
+    async def _synthesize_single(
+        self,
+        text: str,
+        output_path: Path,
+        reference_audio_path: Path | None = None,
+        voice_id: str | None = None,
+        language: str = "en",
+    ) -> Path:
+        if self.settings.voice_provider == "elevenlabs":
+            return await self._synthesize_elevenlabs(
+                text=text,
+                output_path=output_path,
+                voice_id=voice_id or self.settings.elevenlabs_voice_id,
+            )
+        if self.settings.voice_provider == "omnivoice":
+            return await asyncio.to_thread(
+                self._synthesize_omnivoice_sync,
+                text,
+                output_path,
+                reference_audio_path,
+                language,
+            )
+        return await asyncio.to_thread(
+            self._synthesize_coqui_sync,
+            text,
+            output_path,
+            reference_audio_path,
+            language,
+        )
+
+    async def _concat_wav_chunks(
+        self,
+        chunk_paths: list[Path],
+        output_path: Path,
+        pause_sec: float = 0.08,
+    ) -> Path:
+        """Normalize and concatenate multiple synthesized audio chunks into a single WAV."""
+        sample_rate = 24000
+        pause_bytes = b"\x00\x00" * int(sample_rate * max(0.0, pause_sec))
+        pcm_parts: list[bytes] = []
+
+        with tempfile.TemporaryDirectory(prefix="tts_join_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            for idx, src in enumerate(chunk_paths):
+                norm_wav = tmp_root / f"norm_{idx:04d}.wav"
+                await self.runner.run_ffmpeg(
+                    [
+                        "-i",
+                        str(src),
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        str(sample_rate),
+                        "-c:a",
+                        "pcm_s16le",
+                        str(norm_wav),
+                    ]
+                )
+                with wave.open(str(norm_wav), "rb") as wf:
+                    pcm_parts.append(wf.readframes(wf.getnframes()))
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(output_path), "wb") as out_wf:
+            out_wf.setnchannels(1)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(sample_rate)
+            for idx, data in enumerate(pcm_parts):
+                out_wf.writeframes(data)
+                if idx < len(pcm_parts) - 1 and pause_bytes:
+                    out_wf.writeframes(pause_bytes)
+        return output_path
 
     async def synthesize(
         self,
@@ -161,34 +245,37 @@ class VoiceCloner:
         voice_id: str | None = None,
         language: str = "en",
     ) -> Path:
-        """Synthesize `text` in the cloned AI voice and write to `output_path`."""
+        """Synthesize `text` in the cloned AI voice (automatically chunked for long scripts)."""
         cleaned = text.strip()
         if not cleaned:
             raise VoiceCloneError("Cannot synthesize empty script text.")
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.settings.voice_provider == "elevenlabs":
-            return await self._synthesize_elevenlabs(
-                text=cleaned,
+        max_chars = 2400 if self.settings.voice_provider == "elevenlabs" else 220
+        chunks = split_text_chunks(cleaned, max_chars=max_chars)
+        if len(chunks) <= 1:
+            return await self._synthesize_single(
+                text=chunks[0] if chunks else cleaned,
                 output_path=output_path,
-                voice_id=voice_id or self.settings.elevenlabs_voice_id,
-            )
-        if self.settings.voice_provider == "omnivoice":
-            return await asyncio.to_thread(
-                self._synthesize_omnivoice_sync,
-                cleaned,
-                output_path,
-                reference_audio_path,
-                language,
+                reference_audio_path=reference_audio_path,
+                voice_id=voice_id,
+                language=language,
             )
 
-        return await asyncio.to_thread(
-            self._synthesize_coqui_sync,
-            cleaned,
-            output_path,
-            reference_audio_path,
-            language,
-        )
+        with tempfile.TemporaryDirectory(prefix="tts_chunks_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            chunk_paths: list[Path] = []
+            for idx, chunk in enumerate(chunks):
+                chunk_out = tmp_root / f"chunk_{idx:04d}.wav"
+                await self._synthesize_single(
+                    text=chunk,
+                    output_path=chunk_out,
+                    reference_audio_path=reference_audio_path,
+                    voice_id=voice_id,
+                    language=language,
+                )
+                chunk_paths.append(chunk_out)
+            return await self._concat_wav_chunks(chunk_paths, output_path)
 
     def _synthesize_omnivoice_sync(
         self,

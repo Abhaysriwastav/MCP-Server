@@ -585,6 +585,7 @@ def create_dashboard_server(
                                     "script_text": payload.get("script_text") or None,
                                     "reference_audio_source_id": payload.get("reference_audio_source_id") or None,
                                     "voice_id": payload.get("voice_id") or None,
+                                    "target_language": payload.get("target_language") or None,
                                     "keep_background_audio": bool(payload.get("keep_background_audio", False)),
                                 }
                             )
