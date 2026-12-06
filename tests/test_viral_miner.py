@@ -202,19 +202,19 @@ class TestViralMiner(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node") is not None, "node required")
     def test_dashboard_inline_js_is_valid(self) -> None:
-        match = re.search(r"<script>(.*)</script>", DASHBOARD_HTML, re.S)
-        self.assertIsNotNone(match)
-        assert match is not None
+        blocks = re.findall(r"<script>(.*?)</script>", DASHBOARD_HTML, re.S)
+        self.assertGreaterEqual(len(blocks), 1)
         with tempfile.TemporaryDirectory() as tmp:
-            js_path = Path(tmp) / "dashboard.js"
-            js_path.write_text(match.group(1), encoding="utf-8")
-            proc = subprocess.run(
-                ["node", "--check", str(js_path)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            for idx, script in enumerate(blocks):
+                js_path = Path(tmp) / f"dashboard_{idx}.js"
+                js_path.write_text(script, encoding="utf-8")
+                proc = subprocess.run(
+                    ["node", "--check", str(js_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
     def test_generate_karaoke_ass_highlights_each_word(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
